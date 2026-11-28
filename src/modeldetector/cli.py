@@ -59,6 +59,8 @@ def main(argv=None) -> None:
     d.add_argument("--no-sublayer", action="store_true", help="skip the sub-to-API layer checks")
     d.add_argument("--quick", action="store_true", help="fewer requests (~40)")
     d.add_argument("--json", action="store_true", help="print the JSON report")
+    d.add_argument("--no-capability", action="store_true",
+                   help="skip the 8 capability questions (they can burn thinking tokens on Opus-class models)")
 
     c = sp.add_parser("calibrate", help="record a reference fingerprint from a trusted endpoint")
     _common(c)
@@ -100,7 +102,10 @@ def main(argv=None) -> None:
                               budget=a.budget, seed=a.seed)
         if a.quick:
             opts.n_strings, opts.n_dist, opts.capability = 8, 4, False
-        rep = runner.detect(t, opts, log=lambda s: R.console.print(f"[dim]{s}[/]"))
+        if a.no_capability:
+            opts.capability = False
+        log = (lambda s: print(s, file=sys.stderr)) if a.json else (lambda s: R.console.print(f"[dim]{s}[/]"))
+        rep = runner.detect(t, opts, log=log)
         if a.json:
             print(json.dumps(rep, indent=2, ensure_ascii=False, default=str))
         else:

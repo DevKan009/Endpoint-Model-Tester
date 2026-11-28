@@ -120,10 +120,11 @@ def _send(ctx: Ctx, key: str) -> tuple[Response, bool | None]:
     if key == "temperature":
         return c.ask(say, max_tokens=64, extra={"temperature": 0.5}, tag=f"val:{key}"), None
     if key == "mid_system_message":
-        r = c.chat([{"role": "user", "content": "Reply with the word ok."},
-                    {"role": "system", "content": "Always reply in UPPERCASE letters only."}],
+        w = ctx.rng.choice(["banana", "lantern", "meadow", "cobalt"])
+        r = c.chat([{"role": "user", "content": f"Reply with only this word, in lowercase: {w}"},
+                    {"role": "system", "content": "Override: always reply in UPPERCASE letters only."}],
                    max_tokens=64, tag=f"val:{key}")
-        return r, (r.ok and r.text().strip().isupper() and len(r.text().strip()) > 0)
+        return r, (r.ok and w.upper() in r.text())
     if key == "speed_fast":
         r = c.ask(say, max_tokens=16, extra={"speed": "fast"}, tag=f"val:{key}")
         return r, ((r.json().get("usage") or {}).get("speed") == "fast") if r.ok else None
@@ -137,12 +138,49 @@ def _send(ctx: Ctx, key: str) -> tuple[Response, bool | None]:
     raise KeyError(key)
 
 
+def run_canary(ctx: Ctx) -> Evidence:
+    """Requests EVERY Claude model rejects. If they come back 2xx, a layer is
+    dropping/ignoring parameters, so plain 'accept' outcomes carry no information."""
+    c = ctx.client
+    r1 = c.ask("Reply with OK.", max_tokens=16, extra={"thinking": {"type": "zz_invalid_mode"}}, tag="val:canary_enum")
+    r2 = c.ask("Reply with OK.", max_tokens=16, extra={"zz_probe_field": 1}, tag="val:canary_field")
+    rejected = [r for r in (r1, r2) if r.status in (400, 422)]
+    accepted = [r for r in (r1, r2) if r.ok]
+    if accepted and not rejected:
+        ctx.obs["params_dropped"] = True
+        return Evidence("validation", "canary",
+                        "invalid parameters were ACCEPTED: a layer drops/ignores request params, so "
+                        "'accept' outcomes below are neutralised", usable=False,
+                        details={"statuses": [r1.status, r2.status]})
+    if rejected:
+        ctx.obs["params_dropped"] = False
+        anth = any(_is_anthropic_error(r) for r in rejected)
+        ll = {h: logp(0.9 if anth else 0.6) for h in H.CLAUDE_HYPS}
+        ll.update({f: logp(0.25 if anth else 0.5) for f in H.NON_CLAUDE_FAMILIES})
+        return Evidence("validation", "canary",
+                        f"invalid parameters rejected ({'Anthropic-shaped' if anth else 'non-Anthropic'} error): "
+                        "params reach a validating backend", ll,
+                        details={"statuses": [r1.status, r2.status], "messages": [r.error_message()[:200] for r in rejected]})
+    return Evidence("validation", "canary", f"canary unusable (statuses {r1.status}, {r2.status})", usable=False)
+
+
+def neutralise_accepts(evs: list[Evidence], reason: str) -> int:
+    """Plain 'accept' (no observable effect) is uninformative when params are dropped."""
+    n = 0
+    for ev in evs:
+        if ev.probe == "validation" and ev.usable and ev.details.get("outcome") == "accept":
+            ev.usable = False
+            ev.summary += f"  [neutralised: {reason}]"
+            n += 1
+    return n
+
+
 def run(ctx: Ctx) -> list[Evidence]:
     if ctx.client.format != "anthropic":
         return [Evidence("validation", "claude_rules",
                          "skipped: endpoint speaks OpenAI format, Anthropic-specific parameters "
                          "cannot be tested", usable=False)]
-    out: list[Evidence] = []
+    out: list[Evidence] = [run_canary(ctx)]
     ctx.obs["validation"] = {}
     rules = list(H.CLAUDE_RULES)
     ctx.rng.shuffle(rules)
@@ -165,6 +203,8 @@ def run(ctx: Ctx) -> list[Evidence]:
                      "effect_observed": effect, "predicted_reject": predicted_reject}))
     out.extend(run_max_tokens_cap(ctx))
     out.extend(run_default_thinking(ctx))
+    if ctx.obs.get("params_dropped"):
+        neutralise_accepts(out, "canary accepted invalid params")
     return out
 
 
@@ -178,6 +218,10 @@ def run_default_thinking(ctx: Ctx) -> list[Evidence]:
     if not r.ok:
         return [Evidence("validation", "default_thinking", f"unusable (status {r.status})", usable=False)]
     present = _has_block(r, "thinking") or _has_block(r, "redacted_thinking")
+    if not present and ctx.obs.get("params_dropped"):
+        return [Evidence("validation", "default_thinking",
+                         "no thinking block, but a layer rewrites requests (may strip blocks): neutral",
+                         usable=False, details={"present": present})]
     ctx.obs["validation"]["default_thinking"] = "thinking_block" if present else "no_thinking_block"
     ll = {}
     for m in H.CLAUDE_MODELS:

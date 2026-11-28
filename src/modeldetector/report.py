@@ -49,7 +49,13 @@ def render(rep: dict) -> None:
         tb.add_column("model"); tb.add_column("P | Claude", justify="right"); tb.add_column("")
         for m, p in list(cm.items())[:6]:
             tb.add_row(PRETTY.get(m, m), f"{p:.1%}", _bar(p))
-        console.print(tb)
+        if cm:
+            console.print(tb)
+            top_p = next(iter(cm.values()))
+            if top_p < 0.5:
+                console.print("[yellow]Claude model is UNDETERMINED from these signals. If a layer rewrites "
+                              "requests, per-model API rules can't be observed; only calibrated capability/"
+                              "speed/distribution references can separate models here.[/]")
 
     tb = Table(title="Evidence (strongest first)", show_lines=False, show_edge=False)
     tb.add_column("probe", style="dim"); tb.add_column("signal"); tb.add_column("strength", justify="right")

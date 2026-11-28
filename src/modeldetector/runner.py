@@ -94,6 +94,14 @@ def detect(t: Target, opts: Options, log=print) -> dict:
             sub = sublayer.run(ctx)
         except BudgetExceeded as e:
             log(f"[budget] {e}")
+    # A rejected canary proves request params reach a validating backend, so
+    # only fall back to the sub-to-API verdict when the canary didn't prove that.
+    if sub and ctx.obs.get("params_dropped") is not False:
+        flagged = {c["name"] for c in sub["checks"] if c["result"] == "flag"}
+        if sub["score"] >= 6 or flagged & {"max_tokens", "system_prompt", "stop_sequences"}:
+            n = validation.neutralise_accepts(evs, "sub-to-API layer rewrites requests")
+            if n:
+                log(f"[score] neutralised {n} 'accept' validation outcomes (rewriting layer detected)")
     post = E.combine(evs)
     fam = E.family_posterior(post)
     cm = E.claude_model_posterior(post)
@@ -149,6 +157,17 @@ def calibrate(t: Target, hyp: str, opts: Options, trusted_validation: bool, log=
             it = ctx.ask(tokenizer._content(s), max_tokens=16, tag=f"cal:s{i}").input_tokens()
             if it is not None:
                 diffs[s] = it - base[0]
+        # Some gateways *estimate* usage with tiktoken; such counts say nothing about the
+        # real tokenizer and would poison the reference.
+        for tk in ("o200k", "cl100k"):
+            if tk in ctx.tokenizers and diffs:
+                same = sum(tokenizer.expected_diff(ctx.tokenizers[tk], s) == d for s, d in diffs.items())
+                if same / len(diffs) >= 0.9 and not hyp.startswith("gpt"):
+                    log(f"[calibrate] WARNING: counts match {tk} on {same}/{len(diffs)} strings -> the gateway "
+                        "estimates usage; dropping token counts from this reference")
+                    diffs = {}
+                    ref["token_diffs_dropped"] = f"matched {tk}"
+                    break
         ref["token_diffs"] = diffs
         log(f"[calibrate] recorded {len(diffs)} token counts")
     else:

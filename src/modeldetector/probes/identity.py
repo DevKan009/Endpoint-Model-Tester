@@ -55,7 +55,7 @@ def run(ctx: Ctx) -> list[Evidence]:
     # Low weight: open models distilled from Claude/GPT often claim to be them.
     ll = expand_family({f: 0.6 * v for f, v in fam_votes.items()})
     for m, v in model_votes.items():
-        ll[f"claude:{m}"] = ll.get(f"claude:{m}", 0.0) + 0.4 * v
+        ll[f"claude:{m}"] = ll.get(f"claude:{m}", 0.0) + 0.15 * v  # versions are often misreported
     out = [Evidence("identity", "self_report",
                     f"self-reports: {' / '.join(a[:60] for a in answers)}", ll,
                     usable=bool(fam_votes or model_votes),

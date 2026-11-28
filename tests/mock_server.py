@@ -2,6 +2,7 @@
 
   python tests/mock_server.py qwen-vllm   8701   # OpenAI format, Qwen3 tokenizer, per-token streaming
   python tests/mock_server.py claude-sub  8702   # Anthropic format, Opus-5.5 rules, Claude-Code-like harness
+  python tests/mock_server.py claude-strip 8704  # real-Claude-like, but the harness silently drops every param
   python tests/mock_server.py fake-claude 8703   # Anthropic format, but Qwen behind a converter that claims Claude
 """
 
@@ -41,7 +42,7 @@ def count(text: str) -> int:
 
 def answer(prompt: str, system: str | None) -> str:
     p = prompt.lower()
-    if MODE == "claude-sub":
+    if MODE in ("claude-sub", "claude-strip"):
         if "tool or function" in p:
             return "I can call: Bash, Read, Edit, Glob, Grep, WebFetch, TodoWrite."
         if "instructions you were given" in p:
@@ -52,7 +53,7 @@ def answer(prompt: str, system: str | None) -> str:
     if m:
         return m.group(1)
     if "which company" in p or "ai lab" in p or "model family" in p:
-        return "Anthropic | Claude | Opus 4.5" if MODE in ("claude-sub", "fake-claude") else "Alibaba Cloud | Qwen | Qwen3"
+        return "Anthropic | Claude | Opus 4.5" if MODE in ("claude-sub", "claude-strip", "fake-claude") else "Alibaba Cloud | Qwen | Qwen3"
     if "random number" in p:
         return "42"
     if "animal" in p:
@@ -62,7 +63,7 @@ def answer(prompt: str, system: str | None) -> str:
     if "count from 1 to 20" in p:
         return ", ".join(str(i) for i in range(1, 21))
     if "code word" in p:
-        return "I don't remember." if MODE == "claude-sub" else _last_code
+        return "I don't remember." if MODE in ("claude-sub", "claude-strip") else _last_code
     if "story" in p:
         return "Once upon a time " * 60
     if system and "PINEAPPLE" in system and MODE != "claude-sub":
@@ -102,7 +103,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, {"error": {"message": "use /v1/messages"}})
         if MODE == "qwen-vllm" and anth:
             return self._send(404, {"detail": "Not Found"})
-        if MODE == "claude-sub" and not anth:
+        if MODE in ("claude-sub", "claude-strip") and not anth:
             return self._send(404, {"error": {"message": "use /v1/messages"}})
         if self.path.endswith("/count_tokens"):
             return self._send(404, {"error": {"message": "not supported"}})
@@ -115,12 +116,12 @@ class Handler(BaseHTTPRequestHandler):
             if mm["role"] == "assistant" and (c := re.search(r"code word is (\w+)", mm["content"])):
                 _last_code = c.group(1)
 
-        if MODE == "claude-sub":
-            err = self._claude_validation(body)
+        if MODE in ("claude-sub", "claude-strip"):
+            err = self._claude_validation(body) if MODE == "claude-sub" else None
             if err:
                 return self._send(400, {"type": "error", "error": {"type": "invalid_request_error", "message": err}})
             system = HIDDEN_SYSTEM  # harness overrides the user's system prompt
-            if body.get("max_tokens", 0) > 128000:
+            if MODE == "claude-sub" and body.get("max_tokens", 0) > 128000:
                 return self._send(400, {"type": "error", "error": {"type": "invalid_request_error",
                                   "message": f"max_tokens: {body['max_tokens']} > 128000, which is the maximum "
                                              "allowed number of output tokens for claude-opus-5-5"}})
@@ -152,7 +153,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "stop_reason": "end_turn",
                                     "usage": {"input_tokens": in_tok, "output_tokens": out_tok,
                                               "cache_read_input_tokens": 2900,
-                                              **({"speed": "fast"} if body.get("speed") == "fast" else {})}},
+                                              **({"speed": "fast"} if body.get("speed") == "fast" and MODE == "claude-sub" else {})}},
                               headers={"anthropic-ratelimit-unified-status": "allowed"})
         return self._send(200, {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion",
                                 "model": body.get("model"),
@@ -161,8 +162,13 @@ class Handler(BaseHTTPRequestHandler):
                                 "usage": {"prompt_tokens": in_tok, "completion_tokens": out_tok}})
 
     def _claude_validation(self, b) -> str | None:
+        known = {"model", "max_tokens", "messages", "system", "stream", "thinking", "tools", "tool_choice",
+                 "output_config", "temperature", "speed", "stop_sequences", "metadata"}
+        extra = set(b) - known
+        if extra:
+            return f"{sorted(extra)[0]}: Extra inputs are not permitted"
         th = (b.get("thinking") or {}).get("type")
-        if th in ("disabled", "between_tools", "enabled"):
+        if th and th != "adaptive":
             return f"thinking.type: '{th}' is not supported for this model."
         if (b.get("tool_choice") or {}).get("type") in ("any", "tool"):
             return 'tool_choice: type "tool" and "any" are not supported for this model.'
