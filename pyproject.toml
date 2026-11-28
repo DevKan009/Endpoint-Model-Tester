@@ -1,0 +1,24 @@
+[project]
+name = "modeldetector"
+version = "0.1.0"
+description = "Black-box detection of which LLM (and which Claude model) sits behind an API endpoint"
+readme = "README.md"
+authors = [
+    { name = "DevKan009", email = "kanhaagrawal272@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "httpx>=0.29.0",
+    "huggingface-hub>=2.5.0",
+    "python-dotenv>=1.2.4",
+    "rich>=15.0.0",
+    "tiktoken>=0.14.0",
+    "tokenizers>=0.23.3",
+]
+
+[project.scripts]
+modeldetector = "modeldetector.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
