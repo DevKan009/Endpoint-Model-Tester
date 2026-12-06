@@ -133,7 +133,14 @@ def get(key: str) -> LocalTokenizer:
     return LocalTokenizer(spec)
 
 
-def load_all(verbose: bool = False) -> dict[str, LocalTokenizer]:
+_ALL_CACHE: dict[str, LocalTokenizer] | None = None
+
+
+def load_all(verbose: bool = False, cache: bool = False) -> dict[str, LocalTokenizer]:
+    """cache=True keeps the loaded set in memory (long-running server: load once at startup)."""
+    global _ALL_CACHE
+    if cache and _ALL_CACHE is not None:
+        return _ALL_CACHE
     out: dict[str, LocalTokenizer] = {}
     for s in TOKENIZERS:
         try:
@@ -141,4 +148,6 @@ def load_all(verbose: bool = False) -> dict[str, LocalTokenizer]:
         except Exception as e:  # network / missing file: skip, never fake
             if verbose:
                 print(f"[tokenizers] could not load {s.key}: {type(e).__name__}: {e}")
+    if cache:
+        _ALL_CACHE = out
     return out
