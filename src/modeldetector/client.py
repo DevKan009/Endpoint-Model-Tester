@@ -8,6 +8,7 @@ refuse to build.
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,15 +54,18 @@ class Response:
             return "".join(e.text for e in self.events)
         b = self.json()
         if "content" in b and isinstance(b["content"], list):
-            return "".join(c.get("text", "") for c in b["content"] if c.get("type") == "text")
+            return "".join(str(c.get("text") or "") for c in b["content"]
+                           if isinstance(c, dict) and c.get("type") == "text")
         try:
-            return b["choices"][0]["message"].get("content") or ""
+            c = b["choices"][0]["message"].get("content")
+            return c if isinstance(c, str) else ""
         except (KeyError, IndexError, TypeError, AttributeError):
             return ""
 
     def usage(self) -> dict:
         b = self.json()
-        u = b.get("usage") or {}
+        u = b.get("usage")
+        u = u if isinstance(u, dict) else {}
         if not u and self.events:
             # streaming: anthropic puts usage in message_start / message_delta,
             # openai in the final chunk (if stream_options.include_usage)
@@ -72,12 +76,14 @@ class Response:
                 except (json.JSONDecodeError, TypeError):
                     continue
                 if isinstance(d, dict):
-                    if d.get("type") == "message_start":
-                        merged.update(d.get("message", {}).get("usage") or {})
-                    if d.get("usage"):
+                    if d.get("type") == "message_start" and isinstance(d.get("message"), dict):
+                        mu = d["message"].get("usage")
+                        if isinstance(mu, dict):
+                            merged.update(mu)
+                    if isinstance(d.get("usage"), dict):
                         merged.update(d["usage"])
             u = merged
-        return u or {}
+        return u
 
     def input_tokens(self) -> int | None:
         u = self.usage()
@@ -110,7 +116,7 @@ class Response:
                 if d.get("type") == "message_delta":
                     return (d.get("delta") or {}).get("stop_reason")
                 ch = d.get("choices") or []
-                if ch and ch[0].get("finish_reason"):
+                if ch and isinstance(ch[0], dict) and ch[0].get("finish_reason"):
                     return ch[0]["finish_reason"]
         return None
 
@@ -130,18 +136,20 @@ class Client:
     def __init__(self, base_url: str, api_key: str, model: str, api_format: str = "auto",
                  auth_style: str = "auto", log_dir: Path | None = None,
                  max_requests: int = 300, timeout: float = 180.0,
-                 extra_headers: dict[str, str] | None = None):
+                 extra_headers: dict[str, str] | None = None, max_retries: int = 2):
         self.base = base_url.rstrip("/")
         for suffix in ("/chat/completions", "/messages"):
             if self.base.endswith(suffix):
                 self.base = self.base[: -len(suffix)]
-        if not self.base.endswith("/v1"):
+        # Append /v1 unless the URL already ends in a version segment (/v1, /v4, /v1beta ...).
+        if not re.search(r"/v\d+[a-z0-9]*$", self.base):
             self.base += "/v1"
         self.key = api_key
         self.model = model
         self.format = api_format          # "anthropic" | "openai" | "auto"
         self.auth_style = auth_style
         self.max_requests = max_requests
+        self.max_retries = max_retries
         self.n_requests = 0
         self.use_max_completion_tokens = False
         self.records: list[dict] = []
@@ -180,9 +188,41 @@ class Client:
     # ------------------------------------------------------------------
     def raw(self, method: str, path: str, body: dict | None = None, fmt: str | None = None,
             stream: bool = False, headers: dict[str, str] | None = None, tag: str = "") -> Response:
+        """One logical request. Transient failures (transport error, 429, 5xx) are retried with
+        backoff; every attempt is logged. 4xx other than 429 are never retried: validation probes
+        depend on seeing those statuses."""
         if self.n_requests >= self.max_requests:
             raise BudgetExceeded(f"request budget of {self.max_requests} reached")
         self.n_requests += 1
+        resp = self._attempt(method, path, body, fmt, stream, headers, tag)
+        for attempt in range(1, self.max_retries + 1):
+            if not self._retryable(resp):
+                break
+            time.sleep(self._backoff(resp, attempt))
+            resp = self._attempt(method, path, body, fmt, stream, headers, f"{tag}:retry{attempt}")
+        return resp
+
+    @staticmethod
+    def _retryable(resp: "Response") -> bool:
+        """429/5xx, or a transport error where the request never reached the server. Read timeouts
+        and dropped connections are NOT retried: the server may already have generated (and billed)
+        the response."""
+        if resp.status == 0:
+            return (resp.error or "").startswith(("ConnectError", "ConnectTimeout", "PoolTimeout"))
+        return resp.status == 429 or resp.status >= 500
+
+    @staticmethod
+    def _backoff(resp: "Response", attempt: int) -> float:
+        ra = {k.lower(): v for k, v in resp.headers.items()}.get("retry-after")
+        try:
+            if ra is not None:
+                return min(max(float(ra), 0.0), 30.0)
+        except ValueError:
+            pass
+        return min(2.0 ** attempt, 15.0)
+
+    def _attempt(self, method: str, path: str, body: dict | None, fmt: str | None,
+                 stream: bool, headers: dict[str, str] | None, tag: str) -> Response:
         fmt = fmt or self.format
         h = self._headers(fmt)
         if headers:
@@ -220,7 +260,7 @@ class Client:
                 r = self.http.request(method, url, headers=h, json=body)
                 resp = Response(r.status_code, dict(r.headers), _maybe_json(r.text),
                                 time.perf_counter() - t0)
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, UnicodeError) as e:
             resp = Response(0, {}, None, time.perf_counter() - t0, error=f"{type(e).__name__}: {e}")
         self._log({
             "tag": tag, "method": method, "url": url, "request_headers": self._redact(h),
@@ -310,12 +350,13 @@ def _extract_delta(data: str, event: str) -> tuple[str, str]:
         return "", event
     kind = d.get("type") or event
     if kind == "content_block_delta":
-        delta = d.get("delta") or {}
+        delta = d.get("delta") if isinstance(d.get("delta"), dict) else {}
         if delta.get("type") == "text_delta":
             return delta.get("text", ""), "text_delta"
         return "", delta.get("type", kind)
     ch = d.get("choices")
-    if ch and isinstance(ch, list):
+    if ch and isinstance(ch, list) and isinstance(ch[0], dict):
         delta = ch[0].get("delta") or {}
-        return delta.get("content") or "", "chunk"
+        c = delta.get("content") if isinstance(delta, dict) else None
+        return (c if isinstance(c, str) else ""), "chunk"
     return "", kind

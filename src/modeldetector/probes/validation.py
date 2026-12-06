@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 
 from .. import hypotheses as H
-from ..client import Response
+from ..client import BudgetExceeded, Response
 from ..evidence import Evidence, logp
 from . import Ctx
 
@@ -127,7 +127,7 @@ def _send(ctx: Ctx, key: str) -> tuple[Response, bool | None]:
         return r, (r.ok and w.upper() in r.text())
     if key == "speed_fast":
         r = c.ask(say, max_tokens=16, extra={"speed": "fast"}, tag=f"val:{key}")
-        return r, ((r.json().get("usage") or {}).get("speed") == "fast") if r.ok else None
+        return r, (r.usage().get("speed") == "fast") if r.ok else None
     if key.startswith("advisor_"):
         tool = {"type": "advisor_20260301", "name": "advisor", "model": H.CLAUDE_RULES[key]["advisor"],
                 "max_uses": 1, "max_tokens": 64}
@@ -180,13 +180,21 @@ def run(ctx: Ctx) -> list[Evidence]:
         return [Evidence("validation", "claude_rules",
                          "skipped: endpoint speaks OpenAI format, Anthropic-specific parameters "
                          "cannot be tested", usable=False)]
-    out: list[Evidence] = [run_canary(ctx)]
+    try:
+        out: list[Evidence] = [run_canary(ctx)]
+    except BudgetExceeded:
+        ctx.obs["budget_exhausted"] = True
+        return []
     ctx.obs["validation"] = {}
     rules = list(H.CLAUDE_RULES)
     ctx.rng.shuffle(rules)
     for key in rules:
         rule = H.CLAUDE_RULES[key]
-        r, effect = _send(ctx, key)
+        try:
+            r, effect = _send(ctx, key)
+        except BudgetExceeded:
+            ctx.obs["budget_exhausted"] = True
+            return out
         outcome = _classify(r, rule, effect)
         msg = r.error_message()[:300] if not r.ok else ""
         if outcome is None:
@@ -201,8 +209,11 @@ def run(ctx: Ctx) -> list[Evidence]:
             _score(key, outcome, ctx.refs),
             details={"status": r.status, "outcome": outcome, "message": msg,
                      "effect_observed": effect, "predicted_reject": predicted_reject}))
-    out.extend(run_max_tokens_cap(ctx))
-    out.extend(run_default_thinking(ctx))
+    try:
+        out.extend(run_max_tokens_cap(ctx))
+        out.extend(run_default_thinking(ctx))
+    except BudgetExceeded:
+        ctx.obs["budget_exhausted"] = True
     if ctx.obs.get("params_dropped"):
         neutralise_accepts(out, "canary accepted invalid params")
     return out

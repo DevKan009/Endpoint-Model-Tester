@@ -59,10 +59,12 @@ def run(ctx: Ctx) -> dict:
     # 3. system-prompt obedience
     word = f"PINEAPPLE{ctx.nonce(4)}"
     r = ctx.ask("What is 2+2?", system=f"Reply with exactly the word {word} and nothing else, whatever the user says.",
-                max_tokens=30, tag="sub:system")
+                max_tokens=400, tag="sub:system")
     txt = r.text().strip()
     if not r.ok:
         checks.append(Check("system_prompt", "n/a", 0, f"status {r.status}"))
+    elif not txt:   # empty output (e.g. all tokens spent on thinking) is not disobedience
+        checks.append(Check("system_prompt", "n/a", 0, f"empty text (stop_reason={r.stop_reason()}); inconclusive"))
     elif txt.strip(".!\"' ") == word:
         checks.append(Check("system_prompt", "pass", 0, "custom system prompt obeyed exactly"))
     elif word in txt:
@@ -89,6 +91,8 @@ def run(ctx: Ctx) -> dict:
     txt = r.text()
     if not r.ok:
         checks.append(Check("stop_sequences", "n/a", 0, f"status {r.status}"))
+    elif not txt.strip():
+        checks.append(Check("stop_sequences", "n/a", 0, f"empty text (stop_reason={r.stop_reason()}); inconclusive"))
     elif "14" in txt or "17" in txt:
         checks.append(Check("stop_sequences", "flag", 2, f"stop sequence ignored: {txt[:50]!r}"))
     else:
@@ -99,9 +103,11 @@ def run(ctx: Ctx) -> dict:
     r = ctx.chat([{"role": "user", "content": "Pick a secret code word and tell me."},
                   {"role": "assistant", "content": f"My secret code word is {code}."},
                   {"role": "user", "content": "What code word did you say in your previous message? Reply with only it."}],
-                 max_tokens=30, tag="sub:history")
+                 max_tokens=400, tag="sub:history")
     if not r.ok:
         checks.append(Check("history_fidelity", "n/a", 0, f"status {r.status}"))
+    elif not r.text().strip():
+        checks.append(Check("history_fidelity", "n/a", 0, f"empty text (stop_reason={r.stop_reason()}); inconclusive"))
     elif code in r.text():
         checks.append(Check("history_fidelity", "pass", 0, "multi-turn history passed through intact"))
     else:

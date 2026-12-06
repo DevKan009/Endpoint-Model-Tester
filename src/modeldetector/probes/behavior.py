@@ -11,6 +11,7 @@ import math
 import re
 import statistics
 
+from ..client import BudgetExceeded
 from ..evidence import Evidence
 from . import Ctx
 
@@ -92,9 +93,17 @@ def _multinomial_ll(vals: list[str], ref_vals: list[str], alpha: float = 0.5, su
 
 def run(ctx: Ctx, n_dist: int = 8, do_capability: bool = True) -> list[Evidence]:
     out: list[Evidence] = []
-    dists = sample_distributions(ctx, n_dist)
+    try:
+        dists = sample_distributions(ctx, n_dist)
+    except BudgetExceeded:
+        ctx.obs["budget_exhausted"] = True
+        return out
     ctx.obs["distributions"] = dists
-    cap = run_capability(ctx) if do_capability else None
+    try:
+        cap = run_capability(ctx) if do_capability else None
+    except BudgetExceeded:
+        ctx.obs["budget_exhausted"] = True
+        cap = None
     ctx.obs["capability"] = cap
     s = ctx.obs.get("stream") or {}
     tps = None

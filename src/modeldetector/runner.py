@@ -38,6 +38,7 @@ class Options:
     budget: int = 150
     seed: int | None = None
     exclude_refs: set[str] = field(default_factory=set)
+    url_guard: object = None         # callable(url) that raises to block a request (web deployments)
 
 
 def load_refs(exclude: set[str] = frozenset()) -> dict:
@@ -57,12 +58,14 @@ def _make_ctx(t: Target, opts: Options, run_dir: Path) -> Ctx:
     seed = opts.seed if opts.seed is not None else random.SystemRandom().randint(0, 2**31)
     client = Client(t.base_url, t.api_key, t.model, t.api_format, t.auth_style,
                     log_dir=run_dir, max_requests=opts.budget)
-    return Ctx(client=client, seed=seed, rng=random.Random(seed), tokenizers=TR.load_all(),
+    if opts.url_guard is not None:
+        client.http.event_hooks["request"].append(lambda req: opts.url_guard(str(req.url)))
+    return Ctx(client=client, seed=seed, rng=random.Random(seed), tokenizers=TR.load_all(cache=True),
                refs=load_refs(opts.exclude_refs))
 
 
-def detect(t: Target, opts: Options, log=print) -> dict:
-    run_dir = RUNS_DIR / time.strftime("%Y%m%d-%H%M%S")
+def detect(t: Target, opts: Options, log=print, run_dir: Path | None = None) -> dict:
+    run_dir = run_dir or RUNS_DIR / time.strftime("%Y%m%d-%H%M%S")
     ctx = _make_ctx(t, opts, run_dir)
     log(f"[setup] {len(ctx.tokenizers)} local tokenizers, {len(ctx.refs)} reference fingerprints, seed {ctx.seed}")
     fmt = ctx.client.detect_format()
@@ -86,14 +89,29 @@ def detect(t: Target, opts: Options, log=print) -> dict:
             evs.extend(fn())
         except BudgetExceeded as e:
             log(f"[budget] {e}; stopping probes")
+            ctx.obs["budget_exhausted"] = True
             break
-    evs.extend(metadata.run(ctx))
+        except Exception as e:  # one broken probe must not discard the whole run
+            log(f"[probe] {name} crashed: {type(e).__name__}: {e}")
+            evs.append(E.Evidence("runner", name.replace(" ", "_"), f"probe crashed: {type(e).__name__}: {e}",
+                                  usable=False))
+        if ctx.obs.get("budget_exhausted"):
+            log("[budget] request budget exhausted; skipping remaining probes")
+            break
+    try:
+        evs.extend(metadata.run(ctx))
+    except Exception as e:
+        log(f"[probe] metadata crashed: {type(e).__name__}: {e}")
+        evs.append(E.Evidence("runner", "metadata", f"probe crashed: {type(e).__name__}: {e}", usable=False))
     if opts.check_sublayer:
         log("[probe] sub-to-API layer checks ...")
         try:
             sub = sublayer.run(ctx)
         except BudgetExceeded as e:
             log(f"[budget] {e}")
+        except Exception as e:
+            log(f"[probe] sub-to-API checks crashed: {type(e).__name__}: {e}")
+            sub = {"score": 0, "verdict": f"checks crashed: {type(e).__name__}: {e}", "checks": []}
     # A rejected canary proves request params reach a validating backend, so
     # only fall back to the sub-to-API verdict when the canary didn't prove that.
     if sub and ctx.obs.get("params_dropped") is not False:
@@ -105,8 +123,30 @@ def detect(t: Target, opts: Options, log=print) -> dict:
     post = E.combine(evs)
     fam = E.family_posterior(post)
     cm = E.claude_model_posterior(post)
-    flags = consistency_flags(ctx, fam)
+    flags: list[str] = []
+    n_tok_loaded = len(ctx.tokenizers)
+    if n_tok_loaded < len(TR.TOKENIZERS):
+        missing = sorted(s.key for s in TR.TOKENIZERS if s.key not in ctx.tokenizers)
+        flags.append(f"only {n_tok_loaded}/{len(TR.TOKENIZERS)} local tokenizers loaded (missing: {', '.join(missing)}): "
+                     "families without a loaded tokenizer cannot be excluded, so 'Claude by elimination' is weaker "
+                     "(run `modeldetector tokenizers`)")
+    if ctx.obs.get("budget_exhausted"):
+        flags.append(f"request budget ({opts.budget}) exhausted: later probes were skipped or cut short, so the "
+                     "result rests on partial evidence (raise --budget)")
+    if ctx.obs.get("usage_not_scaling"):
+        flags.append("endpoint's usage.input_tokens does not scale with input (fixed/fabricated): token-count "
+                     "evidence was discarded")
+    # Metadata/identity are forgeable, so a verdict needs at least one usable tokenizer, validation or behaviour signal.
+    informative = [ev for ev in evs if ev.usable and ev.loglik and ev.strength() > 0
+                   and ev.probe in ("tokenizer", "validation", "behavior")]
+    verdict = "n/a" if not opts.check_model else ("ok" if informative else "inconclusive")
+    if verdict == "inconclusive":
+        flags.append("INCONCLUSIVE: no usable tokenizer/validation/behaviour evidence (rate limits, errors or fixed "
+                     "usage?); no percentages are reported because they would only reflect the prior")
+    flags = consistency_flags(ctx, fam) + flags if verdict == "ok" else flags
     report = {
+        "verdict": verdict,
+        "tokenizers_loaded": n_tok_loaded,
         "target": {"base_url": t.base_url, "model": t.model, "format": fmt},
         "seed": ctx.seed, "requests_used": ctx.client.n_requests,
         "references_loaded": sorted(ctx.refs),
@@ -168,6 +208,10 @@ def calibrate(t: Target, hyp: str, opts: Options, trusted_validation: bool, log=
                     diffs = {}
                     ref["token_diffs_dropped"] = f"matched {tk}"
                     break
+        if diffs and not tokenizer.usage_scales({k: v for k, v in diffs.items() if k in tokenizer.POOL_SET}):
+            log("[calibrate] WARNING: reported input_tokens do not scale with input -> dropping token counts")
+            diffs = {}
+            ref["token_diffs_dropped"] = "usage does not scale with input"
         ref["token_diffs"] = diffs
         log(f"[calibrate] recorded {len(diffs)} token counts")
     else:

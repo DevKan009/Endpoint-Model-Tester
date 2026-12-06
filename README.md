@@ -22,6 +22,21 @@ uv run modeldetector detect --no-sublayer
 
 Each run writes `runs/<timestamp>/report.json` and `raw.jsonl`. `raw.jsonl` holds every request and response, with API keys redacted.
 
+## Web UI
+
+```bash
+uv run modeldetector ui                 # http://127.0.0.1:8765
+uv run modeldetector ui --host 0.0.0.0 --port 8080   # public: put HTTPS in front (visitors paste API keys)
+uv run modeldetector ui --allow-local   # dev only: lets targets on 127.0.0.1/private ranges through
+```
+
+Plain stdlib server, no extra dependencies. Visitors paste a base URL, key and model; the run streams live and ends in a readable report with a walkthrough.
+
+- The key is held in memory for one run and scrubbed from logs, `raw.jsonl` and `report.json`. It never falls back to `TARGET_API_KEY`.
+- Each run has an unguessable id and its own folder under `runs/web/`. There is no global run list; a browser remembers only its own ids. Reports are kept in memory for 24 hours.
+- The target URL is resolved and refused when non-public (rechecked on every redirect). A DNS-rebinding race between check and connect is not closed.
+- Limits: 3 concurrent runs, 6 runs per IP per hour, server-side request budgets.
+
 ## Signals
 
 | Probe | What it measures | Separates |
@@ -57,3 +72,8 @@ uv run modeldetector evaluate                  # leave-one-out accuracy table
   - Behavior signals are reported but not scored.
   - The per-model rules are expected behaviors, not observed ones.
 - The tests in `tests/mock_server.py` only show that the pipeline works. They are not evidence of accuracy.
+- **Inconclusive runs.** If no tokenizer, validation or behaviour signal produced usable evidence (all requests rate-limited, errors, or `usage` that doesn't scale with the input), the report says `INCONCLUSIVE` and prints no percentages. Transient failures (transport errors, 429, 5xx) are retried twice with backoff, honouring `Retry-After`.
+- **Paths.** `refs/`, `runs/` and `refs_config.json` are resolved against the current working directory, and `.env` is searched from it upwards: run the tool from one directory consistently.
+- **Budget.** `--budget` counts logical requests. Retries of 429/5xx and connection failures aren't counted; read timeouts are never retried (the server may have billed them).
+- **Base URL.** `/v1` is appended unless the URL already ends in a version segment (`/v1`, `/v4`, `/v1beta`).
+- **Tokenizers.** If fewer than 14 local tokenizers load, the report flags it; families without a loaded tokenizer can't be excluded.

@@ -35,6 +35,12 @@ def render(rep: dict) -> None:
                       "calibrate` with a trusted source to make them meaningful.[/]")
 
     fam = rep.get("family_posterior")
+    if rep.get("verdict") == "inconclusive":
+        console.print(Panel.fit("[bold red]INCONCLUSIVE[/]: no usable tokenizer, validation or behaviour evidence "
+                                "was collected. Any percentages would just be the prior, so none are shown. "
+                                "See the evidence table for what failed (429/5xx, fixed usage, errors).",
+                                border_style="red"))
+        fam = None
     if fam:
         tb = Table(title="Model family", show_edge=False)
         tb.add_column("family"); tb.add_column("P", justify="right"); tb.add_column("")

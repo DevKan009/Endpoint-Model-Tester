@@ -17,18 +17,18 @@ import os
 import sys
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
 
 from . import hypotheses as H
 from . import report as R
 from . import runner
 
 
-def _target_from_env(a) -> runner.Target:
+def _target_from_env(a, need_model: bool = True) -> runner.Target:
     base = a.base_url or os.getenv("TARGET_BASE_URL")
     key = os.getenv(a.key_env) if a.key_env else os.getenv("TARGET_API_KEY")
     model = a.model or os.getenv("TARGET_MODEL")
-    if not (base and key and model):
+    if not (base and key and (model or not need_model)):
         sys.exit("Missing target: set TARGET_BASE_URL, TARGET_API_KEY, TARGET_MODEL in .env "
                  "(or pass --base-url/--key-env/--model)")
     return runner.Target(base, key, model, a.format or os.getenv("TARGET_FORMAT", "auto"),
@@ -47,7 +47,8 @@ def _common(p):
 
 
 def main(argv=None) -> None:
-    load_dotenv()
+    # prefer a .env in the working directory (refs/, runs/ and refs_config.json are CWD-relative too)
+    load_dotenv(find_dotenv(usecwd=True) or find_dotenv())
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(prog="modeldetector")
@@ -75,8 +76,18 @@ def main(argv=None) -> None:
     m = sp.add_parser("models", help="list models an endpoint offers")
     _common(m)
     sp.add_parser("tokenizers", help="download/verify local tokenizers")
+    u = sp.add_parser("ui", help="serve the web UI (visitors paste their own endpoint + key)")
+    u.add_argument("--host", default="127.0.0.1")
+    u.add_argument("--port", type=int, default=8765)
+    u.add_argument("--allow-local", action="store_true",
+                   help="dev only: allow targets on loopback/private addresses (disables the SSRF guard)")
 
     a = ap.parse_args(argv)
+
+    if a.cmd == "ui":
+        from .web import server
+        server.serve(a.host, a.port, a.allow_local)
+        return
 
     if a.cmd == "tokenizers":
         from . import tokenizers_registry as TR
@@ -86,7 +97,7 @@ def main(argv=None) -> None:
 
     if a.cmd == "models":
         from .client import Client
-        t = _target_from_env(a)
+        t = _target_from_env(a, need_model=False)
         cl = Client(t.base_url, t.api_key, t.model or "x", "openai", t.auth_style)
         r = cl.raw("GET", "/models", None)
         data = r.json().get("data") if r.ok else None
@@ -105,7 +116,10 @@ def main(argv=None) -> None:
         if a.no_capability:
             opts.capability = False
         log = (lambda s: print(s, file=sys.stderr)) if a.json else (lambda s: R.console.print(f"[dim]{s}[/]"))
-        rep = runner.detect(t, opts, log=log)
+        try:
+            rep = runner.detect(t, opts, log=log)
+        except RuntimeError as ex:  # endpoint unreachable / speaks neither format
+            sys.exit(f"detect failed: {ex}")
         if a.json:
             print(json.dumps(rep, indent=2, ensure_ascii=False, default=str))
         else:
@@ -154,7 +168,14 @@ def evaluate(entries: list[dict], quick: bool) -> None:
         if quick:
             opts.n_strings, opts.n_dist, opts.capability = 8, 4, False
         R.console.print(f"[dim]evaluating {e['label']} ...[/]")
-        rep = runner.detect(t, opts, log=lambda s: None)
+        try:
+            rep = runner.detect(t, opts, log=lambda s: None)
+        except Exception as ex:  # one broken reference must not stop the evaluation
+            R.console.print(f"[yellow]{e['label']}: failed ({type(ex).__name__}: {ex}), skipped[/]")
+            continue
+        if rep.get("verdict") != "ok":
+            R.console.print(f"[yellow]{e['label']}: inconclusive run, excluded from accuracy[/]")
+            continue
         fam = rep["family_posterior"]
         top_fam = next(iter(fam))
         cm = rep["claude_model_posterior"]

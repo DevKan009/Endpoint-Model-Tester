@@ -14,6 +14,7 @@ import math
 
 from .. import hypotheses as H
 from .. import probe_strings as ps
+from ..client import BudgetExceeded
 from ..evidence import Evidence
 from . import Ctx
 
@@ -27,11 +28,24 @@ SPECIAL_STRINGS = [
 PREFIX = "Reply with only the word OK. Ignore this data:"
 SUFFIX = "End of data."
 
+POOL_SET = set(POOL)   # special strings are excluded from the usage-scaling check: sanitising relays legitimately give 0 for them
+
 P_HIT = 0.93       # P(exact count match | backend uses this tokenizer)
 
 
 def _content(s: str | None) -> str:
     return f"{PREFIX} {SUFFIX}" if s is None else f"{PREFIX} {s} {SUFFIX}"
+
+
+def usage_scales(diffs: dict) -> bool:
+    """False when reported input-token counts do not respond to the input (constant, zero or
+    negative differentials): the relay is faking/fixing `usage`, so counts say nothing about the
+    tokenizer. Without this guard every listed tokenizer is rejected and Claude wins 'by elimination'."""
+    vals = list(diffs.values())
+    if len(vals) < 5:
+        return True
+    nonpos = sum(1 for v in vals if v <= 0)
+    return not (len(set(vals)) == 1 or nonpos > max(2, len(vals) // 4))
 
 
 def expected_diff(tok, s: str) -> int:
@@ -63,13 +77,23 @@ def run_counts(ctx: Ctx, k: int = 12, n_special: int = 3) -> list[Evidence]:
 
     observed: dict[str, int] = {}
     for i, s in enumerate(strings):
-        r = ctx.ask(_content(s), max_tokens=16, tag=f"tok:s{i}")
+        try:
+            r = ctx.ask(_content(s), max_tokens=16, tag=f"tok:s{i}")
+        except BudgetExceeded:
+            ctx.obs["budget_exhausted"] = True
+            break
         it = r.input_tokens()
         if it is not None:
             observed[s] = it - b1
     ctx.obs["token_diffs"] = observed
     if len(observed) < 5:
         return [Evidence("tokenizer", "token_counts", f"only {len(observed)} usable counts", usable=False)]
+    if not usage_scales({k: v for k, v in observed.items() if k in POOL_SET}):
+        ctx.obs["usage_not_scaling"] = True
+        return [Evidence("tokenizer", "token_counts",
+                         "reported input_tokens do not scale with the input (constant/zero differences): usage is "
+                         "fixed or fabricated, so token counts carry no information", usable=False,
+                         details={"observed": observed})]
 
     # Expected counts under every local tokenizer
     exp = {key: {s: expected_diff(t, s) for s in observed} for key, t in ctx.tokenizers.items()}
